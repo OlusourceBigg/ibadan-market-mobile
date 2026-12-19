@@ -35,12 +35,16 @@ import {
   List,
   ShieldCheck,
   ChevronRight,
+  Minus,
+  Plus,
+  AlertCircle,
 } from "lucide-react-native";
 import {
   fetchProducts,
   sendOrderToHappyHour,
   HAPPYHOUR_DEEP_LINK_SCHEME,
 } from "./api";
+import { BuyerOrderRecord } from "./BuyerOrders";
 
 const COLORS = {
   bg: "#070A11",
@@ -149,7 +153,14 @@ const IBADAN_MARKET_HUBS: MarketHubDetail[] = [
   },
 ];
 
-export default function CustomerMarketplace() {
+const DELIVERY_FEE = 1500;
+const NIGERIAN_PHONE_REGEX = /^(070|080|081|090|091)\d{8}$/;
+
+export default function CustomerMarketplace({
+  onOrderDispatched,
+}: {
+  onOrderDispatched?: (order: BuyerOrderRecord) => void;
+}) {
   const { width: windowWidth } = useWindowDimensions();
   const containerWidth = Math.min(windowWidth, 1200);
   const numColumns = containerWidth >= 1000 ? 4 : containerWidth >= 700 ? 3 : 2;
@@ -173,12 +184,18 @@ export default function CustomerMarketplace() {
   const [storefrontModalVisible, setStorefrontModalVisible] = useState(false);
   const [activeStall, setActiveStall] = useState<any | null>(null);
 
+  // Product Detail Modal
+  const [detailModalVisible, setDetailModalVisible] = useState(false);
+  const [detailItem, setDetailItem] = useState<any | null>(null);
+  const [orderQty, setOrderQty] = useState(1);
+
   // Fast Checkout & HappyHour Handoff Modal
   const [activeItem, setActiveItem] = useState<any | null>(null);
   const [orderModalVisible, setOrderModalVisible] = useState(false);
   const [dropoffAddress, setDropoffAddress] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [ordering, setOrdering] = useState(false);
+  const [orderError, setOrderError] = useState<string | null>(null);
   const [orderSuccessTicket, setOrderSuccessTicket] = useState<string | null>(
     null
   );
@@ -255,12 +272,13 @@ export default function CustomerMarketplace() {
     return matchesHub && matchesCategory && matchesStall && matchesSearch;
   });
 
-  const handleOpenWhatsApp = (item: any) => {
+  const handleOpenWhatsApp = (item: any, qty = 1) => {
     const phone = item.stallId?.whatsappPhone || "08032437380";
     const cleanPhone = phone.replace(/\D/g, "").replace(/^0/, "234");
-    const msg = `Ẹ n lẹ o! I saw "${item.title}" on Ọjà Ibadan (₦${Number(
-      item.price || 0
-    ).toLocaleString()}). Is it still available for delivery via HappyHour?`;
+    const unitPrice = Number(item.price || 0);
+    const total = unitPrice * qty;
+    const qtyText = qty > 1 ? ` (x${qty} = ₦${total.toLocaleString()})` : "";
+    const msg = `Ẹ n lẹ o! I saw "${item.title}" on Ọjà Ibadan (₦${unitPrice.toLocaleString()})${qtyText}. Is it still available for delivery via HappyHour?`;
     const url =
       Platform.OS === "web"
         ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`
@@ -273,28 +291,54 @@ export default function CustomerMarketplace() {
     setStorefrontModalVisible(true);
   };
 
-  const handleInitiateOrder = (item: any) => {
+  const handleOpenProductDetail = (item: any) => {
+    setDetailItem(item);
+    setOrderQty(1);
+    setDetailModalVisible(true);
+  };
+
+  const handleInitiateOrder = (item: any, qty = 1) => {
+    setDetailModalVisible(false);
     setActiveItem(item);
+    setOrderQty(qty);
     setOrderSuccessTicket(null);
+    setOrderError(null);
     setDropoffAddress("");
     setCustomerPhone("");
     setOrderModalVisible(true);
   };
 
   const handleConfirmOrder = async () => {
-    if (!dropoffAddress.trim() || !customerPhone.trim()) {
-      alert("Please provide your delivery address and contact phone number.");
+    if (ordering) return;
+    setOrderError(null);
+
+    const cleanedAddress = dropoffAddress.trim();
+    const cleanedPhone = customerPhone.replace(/\D/g, "");
+
+    if (!cleanedAddress || cleanedAddress.length < 6) {
+      setOrderError(
+        "Please enter a clear delivery address in Ibadan (e.g. landmark, street, or hall)."
+      );
+      return;
+    }
+
+    if (!NIGERIAN_PHONE_REGEX.test(cleanedPhone)) {
+      setOrderError(
+        "Please enter a valid 11-digit Nigerian phone number (starting with 070, 080, 081, 090, or 091)."
+      );
       return;
     }
 
     setOrdering(true);
     try {
       const stall = activeItem?.stallId;
+      const itemSubtotal = Number(activeItem?.price || 0) * orderQty;
       const response = await sendOrderToHappyHour({
         stallId: stall?._id || "675200000000000000000001",
         productId: activeItem?._id,
-        itemTitle: activeItem?.title,
-        itemPrice: activeItem?.price,
+        itemTitle:
+          orderQty > 1 ? `${activeItem?.title} (x${orderQty})` : activeItem?.title,
+        itemPrice: itemSubtotal,
         pickupDetails: {
           shopName: stall?.shopName || "Bodija Stall",
           marketHub: stall?.market || "Bodija Market",
@@ -309,19 +353,44 @@ export default function CustomerMarketplace() {
             : 3.9167,
         },
         dropoffDetails: {
-          address: dropoffAddress.trim(),
-          recipientPhone: customerPhone.trim(),
+          address: cleanedAddress,
+          recipientPhone: cleanedPhone,
         },
         parcelTier: activeItem?.parcelSize || "small",
       });
 
-      if (response && response.dispatch) {
-        setOrderSuccessTicket(response.dispatch.trackingCode);
+      const trackingCode =
+        response?.dispatch?.trackingCode || response?.trackingCode;
+
+      if (!trackingCode) {
+        setOrderError(
+          "Order was sent, but no tracking ticket was returned. Please try again."
+        );
+        return;
+      }
+
+      setOrderSuccessTicket(trackingCode);
+
+      if (onOrderDispatched) {
+        onOrderDispatched({
+          trackingCode,
+          itemTitle: activeItem?.title || "Marketplace Item",
+          quantity: orderQty,
+          itemSubtotal,
+          deliveryFee: DELIVERY_FEE,
+          totalAmount: itemSubtotal + DELIVERY_FEE,
+          sellerName: stall?.shopName || "Verified Stall",
+          marketHub: stall?.market || "Ibadan Market",
+          dropoffAddress: cleanedAddress,
+          customerPhone: cleanedPhone,
+          createdAt: new Date().toLocaleString(),
+          status: "Dispatched",
+        });
       }
     } catch (error: any) {
-      alert(
-        error.message ||
-          "Failed to transmit dispatch request to HappyHour Logistics."
+      setOrderError(
+        error?.message ||
+          "Could not reach HappyHour Logistics. Check your connection and try again."
       );
     } finally {
       setOrdering(false);
@@ -336,7 +405,7 @@ export default function CustomerMarketplace() {
       if (Platform.OS !== "web" && (await Linking.canOpenURL(deepLink))) {
         await Linking.openURL(deepLink);
       } else {
-        const msg = `Hello HappyHour Logistics! I just dispatched ticket ${orderSuccessTicket} for "${activeItem?.title}". Dropoff: ${dropoffAddress}.`;
+        const msg = `Hello HappyHour Logistics! I just dispatched ticket ${orderSuccessTicket} for "${activeItem?.title}" (x${orderQty}). Dropoff: ${dropoffAddress}.`;
         const url =
           Platform.OS === "web"
             ? `https://wa.me/2348032437380?text=${encodeURIComponent(msg)}`
@@ -346,9 +415,13 @@ export default function CustomerMarketplace() {
         Linking.openURL(url);
       }
     } catch {
-      alert("Dispatch ticket is logged in HappyHour Logistics system.");
+      setOrderError("Dispatch ticket is logged in HappyHour Logistics system.");
     }
   };
+
+  const activeItemSubtotal = Number(activeItem?.price || 0) * orderQty;
+  const activeItemGrandTotal = activeItemSubtotal + DELIVERY_FEE;
+  const detailSubtotal = Number(detailItem?.price || 0) * orderQty;
 
   return (
     <View style={styles.screen}>
@@ -645,34 +718,44 @@ export default function CustomerMarketplace() {
                   key={item._id}
                   style={[styles.gridCard, { width: gridCardWidth }]}
                 >
-                  <View style={styles.gridImageWrap}>
-                    {item.imageUrls && item.imageUrls.length > 0 ? (
-                      <Image
-                        source={{ uri: item.imageUrls[0] }}
-                        style={styles.gridImage}
-                        resizeMode="cover"
-                      />
-                    ) : (
-                      <ShoppingBag size={30} color={COLORS.amber} />
-                    )}
+                  <TouchableOpacity
+                    activeOpacity={0.9}
+                    onPress={() => handleOpenProductDetail(item)}
+                  >
+                    <View style={styles.gridImageWrap}>
+                      {item.imageUrls && item.imageUrls.length > 0 ? (
+                        <Image
+                          source={{ uri: item.imageUrls[0] }}
+                          style={styles.gridImage}
+                          resizeMode="cover"
+                        />
+                      ) : (
+                        <ShoppingBag size={30} color={COLORS.amber} />
+                      )}
 
-                    {item.isNegotiable && (
-                      <View style={styles.negotiableBadge}>
-                        <Text style={styles.negotiableText}>NEGOTIABLE</Text>
+                      {item.isNegotiable && (
+                        <View style={styles.negotiableBadge}>
+                          <Text style={styles.negotiableText}>NEGOTIABLE</Text>
+                        </View>
+                      )}
+
+                      <View style={styles.pricePillSmall}>
+                        <Text style={styles.pricePillSmallText}>
+                          ₦{Number(item.price || 0).toLocaleString()}
+                        </Text>
                       </View>
-                    )}
-
-                    <View style={styles.pricePillSmall}>
-                      <Text style={styles.pricePillSmallText}>
-                        ₦{Number(item.price || 0).toLocaleString()}
-                      </Text>
                     </View>
-                  </View>
+                  </TouchableOpacity>
 
                   <View style={styles.gridCardBody}>
-                    <Text style={styles.gridItemTitle} numberOfLines={2}>
-                      {item.title}
-                    </Text>
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={() => handleOpenProductDetail(item)}
+                    >
+                      <Text style={styles.gridItemTitle} numberOfLines={2}>
+                        {item.title}
+                      </Text>
+                    </TouchableOpacity>
 
                     <TouchableOpacity
                       onPress={() =>
@@ -688,13 +771,13 @@ export default function CustomerMarketplace() {
 
                     <View style={styles.gridActionRow}>
                       <TouchableOpacity
-                        onPress={() => handleOpenWhatsApp(item)}
+                        onPress={() => handleOpenWhatsApp(item, 1)}
                         style={styles.gridChatBtn}
                       >
                         <MessageCircle size={15} color={COLORS.amber} />
                       </TouchableOpacity>
                       <TouchableOpacity
-                        onPress={() => handleInitiateOrder(item)}
+                        onPress={() => handleInitiateOrder(item, 1)}
                         style={styles.gridOrderBtn}
                       >
                         <Truck size={13} color={COLORS.amber} />
@@ -709,39 +792,49 @@ export default function CustomerMarketplace() {
             <View style={{ gap: 16 }}>
               {filteredProducts.map((item) => (
                 <View key={item._id} style={styles.listCard}>
-                  <View style={styles.listImageWrap}>
-                    {item.imageUrls && item.imageUrls.length > 0 ? (
-                      <Image
-                        source={{ uri: item.imageUrls[0] }}
-                        style={styles.listImage}
-                        resizeMode="cover"
-                      />
-                    ) : (
-                      <View style={{ alignItems: "center" }}>
-                        <ShoppingBag size={38} color={COLORS.amber} />
-                        <Text style={styles.placeholderText}>
-                          Ọjà Ibadan Verified Item
+                  <TouchableOpacity
+                    activeOpacity={0.9}
+                    onPress={() => handleOpenProductDetail(item)}
+                  >
+                    <View style={styles.listImageWrap}>
+                      {item.imageUrls && item.imageUrls.length > 0 ? (
+                        <Image
+                          source={{ uri: item.imageUrls[0] }}
+                          style={styles.listImage}
+                          resizeMode="cover"
+                        />
+                      ) : (
+                        <View style={{ alignItems: "center" }}>
+                          <ShoppingBag size={38} color={COLORS.amber} />
+                          <Text style={styles.placeholderText}>
+                            Ọjà Ibadan Verified Item
+                          </Text>
+                        </View>
+                      )}
+
+                      <View style={styles.pricePillLarge}>
+                        <Text style={styles.pricePillLargeText}>
+                          ₦{Number(item.price || 0).toLocaleString()}
                         </Text>
                       </View>
-                    )}
 
-                    <View style={styles.pricePillLarge}>
-                      <Text style={styles.pricePillLargeText}>
-                        ₦{Number(item.price || 0).toLocaleString()}
-                      </Text>
+                      {item.isNegotiable && (
+                        <View style={styles.negotiableBadgeLarge}>
+                          <Text style={styles.negotiableText}>NEGOTIABLE</Text>
+                        </View>
+                      )}
                     </View>
-
-                    {item.isNegotiable && (
-                      <View style={styles.negotiableBadgeLarge}>
-                        <Text style={styles.negotiableText}>NEGOTIABLE</Text>
-                      </View>
-                    )}
-                  </View>
+                  </TouchableOpacity>
 
                   <View style={styles.listCardBody}>
-                    <Text style={styles.listItemTitle} numberOfLines={2}>
-                      {item.title}
-                    </Text>
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={() => handleOpenProductDetail(item)}
+                    >
+                      <Text style={styles.listItemTitle} numberOfLines={2}>
+                        {item.title}
+                      </Text>
+                    </TouchableOpacity>
 
                     <TouchableOpacity
                       onPress={() =>
@@ -760,7 +853,7 @@ export default function CustomerMarketplace() {
 
                     <View style={styles.listActionRow}>
                       <TouchableOpacity
-                        onPress={() => handleOpenWhatsApp(item)}
+                        onPress={() => handleOpenWhatsApp(item, 1)}
                         activeOpacity={0.85}
                         style={styles.listBargainBtn}
                       >
@@ -769,7 +862,7 @@ export default function CustomerMarketplace() {
                       </TouchableOpacity>
 
                       <TouchableOpacity
-                        onPress={() => handleInitiateOrder(item)}
+                        onPress={() => handleInitiateOrder(item, 1)}
                         activeOpacity={0.85}
                         style={styles.listDispatchBtn}
                       >
@@ -786,6 +879,145 @@ export default function CustomerMarketplace() {
           )}
         </View>
       </ScrollView>
+
+      {/* PRODUCT DETAIL MODAL */}
+      <Modal
+        visible={detailModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setDetailModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.detailSheet}>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {detailItem && (
+                <>
+                  <View style={styles.detailImageWrap}>
+                    {detailItem.imageUrls && detailItem.imageUrls.length > 0 ? (
+                      <Image
+                        source={{ uri: detailItem.imageUrls[0] }}
+                        style={styles.detailImage}
+                        resizeMode="cover"
+                      />
+                    ) : (
+                      <ShoppingBag size={46} color={COLORS.amber} />
+                    )}
+
+                    <TouchableOpacity
+                      onPress={() => setDetailModalVisible(false)}
+                      style={styles.detailCloseFloating}
+                    >
+                      <X size={18} color={COLORS.white} />
+                    </TouchableOpacity>
+
+                    {detailItem.isNegotiable && (
+                      <View style={styles.negotiableBadgeLarge}>
+                        <Text style={styles.negotiableText}>NEGOTIABLE</Text>
+                      </View>
+                    )}
+                  </View>
+
+                  <View style={styles.detailBody}>
+                    <View style={styles.detailTopRow}>
+                      <Text style={styles.detailCategory}>
+                        {detailItem.category || "General Goods"}
+                      </Text>
+                      <Text style={styles.detailParcelTag}>
+                        {(detailItem.parcelSize || "small").toUpperCase()} PARCEL
+                      </Text>
+                    </View>
+
+                    <Text style={styles.detailTitle}>{detailItem.title}</Text>
+
+                    <Text style={styles.detailPrice}>
+                      ₦{Number(detailItem.price || 0).toLocaleString()}
+                    </Text>
+
+                    {/* Stall Info Card */}
+                    <TouchableOpacity
+                      onPress={() => {
+                        setDetailModalVisible(false);
+                        if (detailItem.stallId) {
+                          handleOpenStorefront(detailItem.stallId);
+                        }
+                      }}
+                      style={styles.detailStallCard}
+                    >
+                      <View style={styles.stallAvatar}>
+                        <Store size={18} color={COLORS.amber} />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <View style={styles.stallNameRow}>
+                          <Text style={styles.stallName} numberOfLines={1}>
+                            {detailItem.stallId?.shopName || "Verified Stall"}
+                          </Text>
+                          <ShieldCheck size={14} color={COLORS.amber} />
+                        </View>
+                        <Text style={styles.stallMeta} numberOfLines={1}>
+                          {detailItem.stallId?.market || "Ibadan Market"} •{" "}
+                          {detailItem.stallId?.landmark || "Central Axis"}
+                        </Text>
+                      </View>
+                      <ChevronRight size={16} color={COLORS.amber} />
+                    </TouchableOpacity>
+
+                    {/* Quantity Selector */}
+                    <View style={styles.qtyRow}>
+                      <View>
+                        <Text style={styles.fieldLabel}>QUANTITY</Text>
+                        <Text style={styles.qtySubtotal}>
+                          Subtotal: ₦{detailSubtotal.toLocaleString()}
+                        </Text>
+                      </View>
+
+                      <View style={styles.qtyControls}>
+                        <TouchableOpacity
+                          onPress={() =>
+                            setOrderQty((q) => (q > 1 ? q - 1 : 1))
+                          }
+                          style={styles.qtyBtn}
+                        >
+                          <Minus size={16} color={COLORS.amber} />
+                        </TouchableOpacity>
+                        <Text style={styles.qtyValue}>{orderQty}</Text>
+                        <TouchableOpacity
+                          onPress={() => setOrderQty((q) => q + 1)}
+                          style={styles.qtyBtn}
+                        >
+                          <Plus size={16} color={COLORS.amber} />
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+
+                    {/* Action Buttons */}
+                    <View style={styles.detailActions}>
+                      <TouchableOpacity
+                        onPress={() => handleOpenWhatsApp(detailItem, orderQty)}
+                        activeOpacity={0.85}
+                        style={styles.listBargainBtn}
+                      >
+                        <MessageCircle size={16} color={COLORS.amber} />
+                        <Text style={styles.listBargainBtnText}>Bargain</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        onPress={() => handleInitiateOrder(detailItem, orderQty)}
+                        activeOpacity={0.85}
+                        style={styles.listDispatchBtn}
+                      >
+                        <Truck size={16} color={COLORS.amber} />
+                        <Text style={styles.listDispatchBtnText}>
+                          BUY & DISPATCH
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                </>
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
 
       {/* SELLER STOREFRONT MODAL */}
       <Modal
@@ -922,6 +1154,7 @@ export default function CustomerMarketplace() {
                     <View style={{ flex: 1, paddingRight: 12 }}>
                       <Text style={styles.orderItemTitle} numberOfLines={1}>
                         {activeItem.title}
+                        {orderQty > 1 ? ` (x${orderQty})` : ""}
                       </Text>
                       <Text style={styles.modalInfoSecondary}>
                         Seller:{" "}
@@ -930,12 +1163,12 @@ export default function CustomerMarketplace() {
                       </Text>
                     </View>
                     <Text style={styles.orderItemPrice}>
-                      ₦{Number(activeItem.price || 0).toLocaleString()}
+                      ₦{activeItemSubtotal.toLocaleString()}
                     </Text>
                   </View>
                 )}
 
-                <View style={{ gap: 14, marginBottom: 18 }}>
+                <View style={{ gap: 14, marginBottom: 16 }}>
                   <View>
                     <Text style={styles.fieldLabel}>
                       DELIVERY ADDRESS IN IBADAN
@@ -944,36 +1177,62 @@ export default function CustomerMarketplace() {
                       placeholder="e.g. Queen Idia Hall, UI or Ring Road, Ibadan"
                       placeholderTextColor={COLORS.textMuted}
                       value={dropoffAddress}
-                      onChangeText={setDropoffAddress}
+                      onChangeText={(text) => {
+                        setDropoffAddress(text);
+                        if (orderError) setOrderError(null);
+                      }}
                       style={styles.fieldInput}
                     />
                   </View>
 
                   <View>
                     <Text style={styles.fieldLabel}>
-                      YOUR PHONE NUMBER (FOR RIDER CALL)
+                      YOUR PHONE NUMBER (11 DIGITS FOR RIDER CALL)
                     </Text>
                     <TextInput
                       placeholder="e.g. 08032437380"
                       placeholderTextColor={COLORS.textMuted}
                       keyboardType="phone-pad"
+                      maxLength={11}
                       value={customerPhone}
-                      onChangeText={setCustomerPhone}
+                      onChangeText={(text) => {
+                        setCustomerPhone(text.replace(/\D/g, ""));
+                        if (orderError) setOrderError(null);
+                      }}
                       style={styles.fieldInput}
                     />
                   </View>
                 </View>
 
+                {orderError && (
+                  <View style={styles.errorBanner}>
+                    <AlertCircle size={16} color="#FCA5A5" />
+                    <Text style={styles.errorBannerText}>{orderError}</Text>
+                  </View>
+                )}
+
                 <View style={styles.feeRow}>
-                  <Text style={styles.feeLabel}>HappyHour Delivery Fee</Text>
-                  <Text style={styles.feeAmount}>₦1,500</Text>
+                  <View>
+                    <Text style={styles.feeLabel}>
+                      HappyHour Delivery Fee: ₦{DELIVERY_FEE.toLocaleString()}
+                    </Text>
+                    <Text style={styles.modalInfoSecondary}>
+                      Total (Item + Delivery)
+                    </Text>
+                  </View>
+                  <Text style={styles.feeAmount}>
+                    ₦{activeItemGrandTotal.toLocaleString()}
+                  </Text>
                 </View>
 
                 <TouchableOpacity
                   onPress={handleConfirmOrder}
                   disabled={ordering}
                   activeOpacity={0.85}
-                  style={styles.primaryCtaBtn}
+                  style={[
+                    styles.primaryCtaBtn,
+                    ordering && { opacity: 0.7 },
+                  ]}
                 >
                   {ordering ? (
                     <ActivityIndicator color={COLORS.amber} />
@@ -1001,7 +1260,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bg,
   },
   scrollContent: {
-    paddingTop: Platform.OS === "web" ? 20 : 48,
+    paddingTop: Platform.OS === "web" ? 20 : 16,
     paddingBottom: 110,
   },
   topBar: {
@@ -1556,6 +1815,134 @@ const styles = StyleSheet.create({
     width: "100%",
     alignSelf: "center",
   },
+  detailSheet: {
+    backgroundColor: COLORS.surface,
+    borderTopWidth: 2,
+    borderTopColor: COLORS.amber,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    overflow: "hidden",
+    maxWidth: 640,
+    maxHeight: "90%",
+    width: "100%",
+    alignSelf: "center",
+  },
+  detailImageWrap: {
+    width: "100%",
+    height: 240,
+    backgroundColor: COLORS.surfaceElevated,
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  detailImage: {
+    width: "100%",
+    height: "100%",
+  },
+  detailCloseFloating: {
+    position: "absolute",
+    top: 14,
+    left: 14,
+    width: 36,
+    height: 36,
+    borderRadius: 999,
+    backgroundColor: "rgba(7, 10, 17, 0.78)",
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  detailBody: {
+    padding: 20,
+    gap: 12,
+  },
+  detailTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  detailCategory: {
+    color: COLORS.amber,
+    fontSize: 12,
+    fontWeight: "800",
+    letterSpacing: 0.4,
+  },
+  detailParcelTag: {
+    color: COLORS.textSecondary,
+    fontSize: 10,
+    fontWeight: "800",
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  detailTitle: {
+    color: COLORS.white,
+    fontSize: 20,
+    fontWeight: "900",
+    lineHeight: 26,
+  },
+  detailPrice: {
+    color: COLORS.amber,
+    fontSize: 22,
+    fontWeight: "900",
+  },
+  detailStallCard: {
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 16,
+    padding: 13,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    marginTop: 4,
+  },
+  qtyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 16,
+    padding: 14,
+  },
+  qtySubtotal: {
+    color: COLORS.white,
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  qtyControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+  },
+  qtyBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.amber,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  qtyValue: {
+    color: COLORS.white,
+    fontSize: 16,
+    fontWeight: "900",
+    minWidth: 20,
+    textAlign: "center",
+  },
+  detailActions: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 6,
+    marginBottom: 8,
+  },
   modalHeader: {
     flexDirection: "row",
     alignItems: "flex-start",
@@ -1728,6 +2115,25 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     color: COLORS.white,
     fontSize: 14,
+  },
+  errorBanner: {
+    backgroundColor: "rgba(127, 29, 29, 0.45)",
+    borderWidth: 1,
+    borderColor: "#EF4444",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 14,
+  },
+  errorBannerText: {
+    color: "#FCA5A5",
+    fontSize: 12,
+    fontWeight: "700",
+    flex: 1,
+    lineHeight: 17,
   },
   feeRow: {
     backgroundColor: "rgba(153, 27, 27, 0.25)",
